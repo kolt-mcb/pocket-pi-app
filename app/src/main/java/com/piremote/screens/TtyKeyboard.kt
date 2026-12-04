@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -222,6 +223,7 @@ private fun ModifierKeyRow(
             KeyCap("^C") { onBytes(TtyKeys.CTRL_C); mods.clear() }
             KeyCap("^D") { onBytes(TtyKeys.CTRL_D); mods.clear() }
         }
+        KeyCap("↵", description = "Enter") { onBytes(TtyKeys.ENTER); mods.clear() }
         KeyCap("paste") { onPaste() }
         KeyCap("📎", description = "attach image") { onPickImage() }
     }
@@ -383,9 +385,14 @@ private fun TtyInputCapture(
             capitalization = KeyboardCapitalization.None,
             autoCorrectEnabled = true,
             keyboardType = KeyboardType.Text,
-            imeAction = ImeAction.None,
+            imeAction = ImeAction.Send,
         ),
-        singleLine = false,
-        maxLines = 1,
+        keyboardActions = KeyboardActions(onSend = {
+            onBytes(TtyKeys.ENTER)
+            sent = ""
+            field = baseField()
+            mods.clear()
+        }),
+        singleLine = true,
     )
 }
