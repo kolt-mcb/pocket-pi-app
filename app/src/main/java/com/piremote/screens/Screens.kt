@@ -63,6 +63,7 @@ import java.util.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import java.util.ConcurrentModificationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
@@ -1031,7 +1032,20 @@ private fun MirrorPane(
                 continue
             }
             if (!settled && !backstop) continue
-            val res = withContext(Dispatchers.Default) { MirrorAnchors.compute(f.lines, reps) }
+            // The frame buffer is a shared mutable list: the WS thread
+            // mutates it in place (keyframe swaps, head-trimmed diffs)
+            // while this scan iterates it off-main. A landed update
+            // mid-iteration throws CME/IOOBE — skip the tick (the next
+            // settled scan re-anchors ~1.6s later) instead of crashing.
+            val res = try {
+                withContext(Dispatchers.Default) { MirrorAnchors.compute(f.lines, reps) }
+            } catch (e: ConcurrentModificationException) {
+                android.util.Log.d("Anchors", "scan skipped: buffer raced (CME)")
+                continue
+            } catch (e: IndexOutOfBoundsException) {
+                android.util.Log.d("Anchors", "scan skipped: buffer raced (IOOBE)")
+                continue
+            }
             android.util.Log.d("Anchors", "scan: reps=${reps.size} frame=${f.lines.size} anchors=${res.keys}")
             if (res != speakerAnchors) speakerAnchors = res
             lastScanMs = System.currentTimeMillis()
