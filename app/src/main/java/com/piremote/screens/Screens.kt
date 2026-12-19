@@ -865,13 +865,11 @@ fun ChatScreen(
     clientCount: Int = 0,
     showSessionSelector: Boolean = true,
 ) {
-        // Mirror state computed up front: when a live frame is showing, the
-        // mirror already renders pi's FULL screen (its loader, status line,
-        // widgets, footer), so we suppress the app's duplicate chrome below to
-        // avoid a second "Working..." spinner and stray separators.
-        val mirrorFrame by vm.mirrorFrame.collectAsState()
-        // Terminal text size, pinch-adjustable and persisted across launches.
-        val ttyFontSp by vm.ttyFontSp.collectAsState()
+        // NOTE: the mirror frame and the terminal font size are deliberately NOT
+        // collected here. Collecting the frame at this scope recomposed the whole
+        // ChatScreen — header, banners, session selector, keyboard bar — on every
+        // mirror frame, i.e. tens of times a second while pi streams. Both live
+        // inside MirrorPane below, so a frame invalidates only the terminal.
         val selfId = sessions.firstOrNull { it.isSelf }?.id
         val chosen = sessions.firstOrNull { it.id == selectedSession }
             ?: sessions.firstOrNull { it.isSelf }
@@ -905,10 +903,6 @@ fun ChatScreen(
                 vm.setMirror(false, mirrorTarget)
             }
         }
-        val liveFrame = mirrorFrame?.takeIf {
-            if (mirrorTarget.isBlank()) (selfId == null || it.agentId == selfId) else it.agentId == mirrorTarget
-        }
-
         Column(modifier = Modifier.fillMaxSize().background(bg).imePadding()) {
         PiHeader(status, busy, { vm.disconnect() }, uiTitle?.take(30))
 
@@ -938,86 +932,17 @@ fun ChatScreen(
             keyboardController?.show()
         }
 
-        // Inline read-aloud anchors: locate assistant replies inside the mirror
-        // grid so MirrorSurface can draw a small 🔊 at the end of each block.
-        // STATELESS: re-scan the whole buffer against every reply this process
-        // has seen (the durable per-agent store), whenever things go quiet.
-        // No anchor bookkeeping can go stale — scroll, reflow, and new turns
-        // simply re-anchor on the next settled tick. The live message flow is
-        // NOT used here: it is connection-scoped and resets race the DB
-        // restore, which is why one-shot anchoring kept losing icons.
-        val durableReplies by vm.st.durableReplies.collectAsState()
-        val repliesForScan by rememberUpdatedState(durableReplies)
-        val currentFrameForAnchors by rememberUpdatedState(liveFrame)
-        var speakerAnchors by remember { mutableStateOf(emptyMap<Int, SpeakerAnchor>()) }
-        val ttsSpeakingId by vm.tts.speakingId.collectAsState()
-        LaunchedEffect(mirrorTarget, liveFrame != null) {
-            speakerAnchors = emptyMap()
-            var lastSig = ""
-            var quietTicks = 0
-            var lastScanMs = 0L
-            while (isActive) {
-                delay(800)
-                val f = currentFrameForAnchors
-                val reps = repliesForScan
-                // Signature: buffer size + reply count + last reply's content.
-                // Streaming changes the frame every tick, so scans only fire
-                // once the buffer AND the reply set have been stable ~1.6s.
-                val sig = "${f?.lines?.size}:${reps.size}:${reps.lastOrNull()?.content?.hashCode()}"
-                quietTicks = if (sig == lastSig) quietTicks + 1 else 0
-                lastSig = sig
-                val now = System.currentTimeMillis()
-                val settled = quietTicks >= 1 && now - lastScanMs >= 800
-                val backstop = now - lastScanMs > 6000
-                if (f == null || reps.isEmpty()) {
-                    if (speakerAnchors.isNotEmpty()) speakerAnchors = emptyMap()
-                    continue
-                }
-                if (!settled && !backstop) continue
-                val res = withContext(Dispatchers.Default) { MirrorAnchors.compute(f.lines, reps) }
-                android.util.Log.d("Anchors", "scan: reps=${reps.size} frame=${f.lines.size} anchors=${res.keys}")
-                if (res != speakerAnchors) speakerAnchors = res
-                lastScanMs = System.currentTimeMillis()
-            }
-        }
-
         // The mirror IS the session view — it renders pi's whole screen (status,
         // widgets, loader, footer). A neutral placeholder shows until the first
-        // frame arrives (no UI flash).
-        BoxWithConstraints(modifier = Modifier.weight(1f)) {
-            // Measured monospace metrics feed the host so it renders at our width.
-            // Pinching the mirror changes ttyFontSp, which re-measures the grid and
-            // reports the new column count, so pi re-composes at the new size.
-            val ttyFont = ttyFontSp.sp
-            val metrics = rememberTtyMetrics(maxWidth, ttyFont)
-            LaunchedEffect(metrics.cols) { vm.reportViewport(metrics.cols) }
-            if (liveFrame != null) {
-                MirrorSurface(
-                    frame = liveFrame,
-                    modifier = Modifier.fillMaxSize(),
-                    onInput = { vm.sendMirrorInput(it, mirrorTarget) },
-                    onRequestKeyboard = openKeyboard,
-                    fontSize = ttyFont,
-                    onZoom = { vm.zoomTtyFont(it) },
-                    onZoomEnd = { vm.saveTtyFontSp() },
-                    speakers = speakerAnchors,
-                    speakingId = ttsSpeakingId,
-                    onSpeak = { id, text ->
-                        if (vm.tts.speakingId.value == id) vm.tts.stop()
-                        else vm.tts.speak(id, text)
-                    },
-                )
-            } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        "connecting to session…",
-                        color = textMuted,
-                        fontFamily = piMono,
-                        fontSize = 13.sp,
-                    )
-                }
-            }
-        }
+        // frame arrives (no UI flash). Read-aloud anchor state lives inside
+        // MirrorPane so per-frame recomposition stays scoped there.
+        MirrorPane(
+            vm = vm,
+            mirrorTarget = mirrorTarget,
+            selfId = selfId,
+            onRequestKeyboard = openKeyboard,
+            modifier = Modifier.weight(1f),
+        )
 
         // Type straight into pi's terminal: a special-key row (esc/ctrl/alt/arrows)
         // above the keyboard plus hidden keystroke capture, both forwarding raw
@@ -1026,6 +951,105 @@ fun ChatScreen(
             TtyKeyboardBar(vm = vm, agentId = mirrorTarget, focusRequester = ttyFocus)
         }
         // No app footer: pi's own footer (cwd, model, remote status) is in the mirror.
+    }
+}
+
+/**
+ * The terminal itself, and the only thing that recomposes when a mirror frame
+ * lands. Collecting the frame here rather than in [ChatScreen] keeps the header,
+ * banners, session selector and keyboard bar out of the per-frame path.
+ */
+@Composable
+private fun MirrorPane(
+    vm: ChatViewModel,
+    mirrorTarget: String,
+    selfId: String?,
+    onRequestKeyboard: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val mirrorFrame by vm.mirrorFrame.collectAsState()
+    // Terminal text size, pinch-adjustable and persisted across launches.
+    val ttyFontSp by vm.ttyFontSp.collectAsState()
+    val liveFrame = mirrorFrame?.takeIf {
+        if (mirrorTarget.isBlank()) (selfId == null || it.agentId == selfId) else it.agentId == mirrorTarget
+    }
+
+    // Inline read-aloud anchors: locate assistant replies inside the mirror
+    // grid so MirrorSurface can draw a small 🔊 at the end of each block.
+    // STATELESS: re-scan the whole buffer against every reply this process
+    // has seen (the durable per-agent store), whenever things go quiet.
+    // No anchor bookkeeping can go stale — scroll, reflow, and new turns
+    // simply re-anchor on the next settled tick. The live message flow is
+    // NOT used here: it is connection-scoped and resets race the DB
+    // restore, which is why one-shot anchoring kept losing icons.
+    val durableReplies by vm.st.durableReplies.collectAsState()
+    val repliesForScan by rememberUpdatedState(durableReplies)
+    val currentFrameForAnchors by rememberUpdatedState(liveFrame)
+    var speakerAnchors by remember { mutableStateOf(emptyMap<Int, SpeakerAnchor>()) }
+    val ttsSpeakingId by vm.tts.speakingId.collectAsState()
+    LaunchedEffect(mirrorTarget, liveFrame != null) {
+        speakerAnchors = emptyMap()
+        var lastSig = ""
+        var quietTicks = 0
+        var lastScanMs = 0L
+        while (isActive) {
+            delay(800)
+            val f = currentFrameForAnchors
+            val reps = repliesForScan
+            // Signature: buffer size + reply count + last reply's content.
+            // Streaming changes the frame every tick, so scans only fire
+            // once the buffer AND the reply set have been stable ~1.6s.
+            val sig = "${f?.lines?.size}:${reps.size}:${reps.lastOrNull()?.content?.hashCode()}"
+            quietTicks = if (sig == lastSig) quietTicks + 1 else 0
+            lastSig = sig
+            val now = System.currentTimeMillis()
+            val settled = quietTicks >= 1 && now - lastScanMs >= 800
+            val backstop = now - lastScanMs > 6000
+            if (f == null || reps.isEmpty()) {
+                if (speakerAnchors.isNotEmpty()) speakerAnchors = emptyMap()
+                continue
+            }
+            if (!settled && !backstop) continue
+            val res = withContext(Dispatchers.Default) { MirrorAnchors.compute(f.lines, reps) }
+            android.util.Log.d("Anchors", "scan: reps=${reps.size} frame=${f.lines.size} anchors=${res.keys}")
+            if (res != speakerAnchors) speakerAnchors = res
+            lastScanMs = System.currentTimeMillis()
+        }
+    }
+
+    BoxWithConstraints(modifier = modifier) {
+        // Measured monospace metrics feed the host so it renders at our width.
+        // Pinching the mirror changes ttyFontSp, which re-measures the grid and
+        // reports the new column count, so pi re-composes at the new size.
+        val ttyFont = ttyFontSp.sp
+        val metrics = rememberTtyMetrics(maxWidth, ttyFont)
+        LaunchedEffect(metrics.cols) { vm.reportViewport(metrics.cols) }
+        if (liveFrame != null) {
+            MirrorSurface(
+                frame = liveFrame,
+                modifier = Modifier.fillMaxSize(),
+                onInput = { vm.sendMirrorInput(it, mirrorTarget) },
+                onRequestKeyboard = onRequestKeyboard,
+                fontSize = ttyFont,
+                onZoom = { vm.zoomTtyFont(it) },
+                onZoomEnd = { vm.saveTtyFontSp() },
+                speakers = speakerAnchors,
+                speakingId = ttsSpeakingId,
+                onSpeak = { id, text ->
+                    if (vm.tts.speakingId.value == id) vm.tts.stop()
+                    else vm.tts.speak(id, text)
+                },
+            )
+        } else {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    "connecting to session…",
+                    color = textMuted,
+                    fontFamily = piMono,
+                    fontSize = 13.sp,
+                )
+            }
+        }
     }
 }
 

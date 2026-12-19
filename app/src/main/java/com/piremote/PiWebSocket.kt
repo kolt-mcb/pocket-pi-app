@@ -1,5 +1,8 @@
 package com.piremote
 
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +37,21 @@ class PiWebSocket : WebSocketListener() {
     private var sock: WebSocket? = null
     private var pendingUrl: String = ""
     private var retryCount = 0
+
+    // ── Background/battery policy state (driven by ConnectionPolicy) ──────
+    // Idle release: the app went to the background with nothing in flight, so
+    // we closed the socket to stop the 15s keepalive ping. `pendingUrl` is
+    // deliberately kept — resumeFromIdle() brings the link straight back
+    // without going through a full ChatViewModel.connect() (DB reload, fresh
+    // collectors), which is what makes the return feel like it never dropped.
+    @Volatile private var idleSuspended = false
+    val isIdleSuspended: Boolean get() = idleSuspended
+
+    // Last known connectivity, from ConnectivityManager. Retrying into a radio
+    // we know is down is pure battery burn *and* it silently eats the retry
+    // budget, which is how the app used to end up permanently Error'd after a
+    // walk out of Wi-Fi range.
+    @Volatile private var networkUp = true
 
     /** Build an OkHttpClient suited to the URL: a plain client for `ws://`, or
      *  a TLS client with **fingerprint-pinned** trust for `wss://?...&fp=<sha256>`.
@@ -228,10 +246,20 @@ class PiWebSocket : WebSocketListener() {
     val mirrorFrameFlow: StateFlow<MirrorFrame?> get() = _mirrorFrame
     // Reconstructed mirror line buffer, for applying row-level diffs (mirror_diff).
     // The host sends a full mirror_frame keyframe on subscribe, then diffs against
-    // exactly what it last sent us, so this stays in sync. Touched only on the
-    // single OkHttp reader thread (dispatch), so no synchronization needed.
-    private var mirrorBuf: MutableList<String> = mutableListOf()
+    // exactly what it last sent us, so this stays in sync. Written only on the
+    // single OkHttp reader thread (dispatch); read by composition on the main
+    // thread, which is exactly what a snapshot list is for.
+    //
+    // It is a SnapshotStateList, not a plain list copied into each frame, because
+    // copying it per frame was O(buffer) work — and an O(buffer) allocation — on
+    // every diff, so the mirror got slower the longer the conversation ran. Rows
+    // are mutated in place inside one snapshot, so Compose invalidates only the
+    // rows that actually changed and never observes a half-applied diff.
+    private val mirrorBuf: SnapshotStateList<String> = mutableStateListOf()
     private var mirrorBufAgent: String = ""
+    // How many head rows of the host's buffer we've trimmed away locally (see
+    // MIRROR_KEEP_LINES). Host row `i` lives at `mirrorBuf[i - mirrorDropped]`.
+    private var mirrorDropped: Int = 0
     // PiPerf: nanoTime of the last keystroke sent to the host. On the next mirror
     // frame we log the gap (echo round-trip = network + host compose), then clear it.
     // Touched from the IME (send) and the reader thread (frame) — volatile is enough
@@ -278,6 +306,7 @@ class PiWebSocket : WebSocketListener() {
     fun connect(url: String) {
         pendingUrl = url
         retryCount = 0
+        idleSuspended = false
         doConnect(url)
     }
     private fun doConnect(url: String) {
@@ -311,11 +340,75 @@ class PiWebSocket : WebSocketListener() {
     fun disconnect() {
         pendingUrl = ""
         retryCount = 0
+        idleSuspended = false
         reconnectJob?.cancel()
         reconnectJob = null
         sock?.close(1000, null)
         // NOTE: do NOT cancel `scope` — it hosts the stateIn sharing coroutines
         // for the UI-facing flows, and this object is reused across reconnects.
+    }
+
+    // ── Background lifecycle ─────────────────────────────────────────────
+    // These four are the only entry points ConnectionPolicy needs. They're all
+    // idempotent and safe to call from any thread.
+
+    /**
+     * Release the socket because the app is backgrounded and idle. Keeps
+     * [pendingUrl] so [resumeFromIdle] can restore it. `sock` is nulled *before*
+     * the close so the resulting onClosed/onFailure callback fails its
+     * `ws !== sock` identity check and can't schedule an auto-reconnect — the
+     * whole point is to stop talking to the network until we're foreground again.
+     */
+    fun suspendForIdle() {
+        if (idleSuspended || pendingUrl.isBlank()) return
+        idleSuspended = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+        val s = sock
+        sock = null
+        s?.close(1000, "idle")
+        _s.value = ConnectionStatus.Disconnected
+    }
+
+    /** Bring back a link released by [suspendForIdle]. No-op otherwise. */
+    fun resumeFromIdle() {
+        if (!idleSuspended) return
+        idleSuspended = false
+        retryNow()
+    }
+
+    /**
+     * Try again right now, with a fresh retry budget. Called when something
+     * changed that makes a retry newly worth it (app came to the foreground, a
+     * network appeared) rather than "the last attempt failed" — so resetting
+     * [retryCount] here is correct, not a way to loop forever.
+     */
+    fun retryNow() {
+        if (idleSuspended || pendingUrl.isBlank() || !networkUp) return
+        val st = _s.value
+        if (st == ConnectionStatus.Connected || st == ConnectionStatus.Connecting) return
+        retryCount = 0
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch { reconnect() }
+    }
+
+    /** Connectivity changed. Down: stop retrying. Up: retry immediately. */
+    fun setNetworkAvailable(up: Boolean) {
+        val was = networkUp
+        networkUp = up
+        if (!up) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            return
+        }
+        if (was) return   // already up; nothing new happened
+        // Small settle delay: onAvailable fires before routes/DHCP are
+        // necessarily usable, and an instant attempt tends to fail and burn a retry.
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(400)
+            retryNow()
+        }
     }
 
     // Push a transient notify banner (max 5 kept, auto-expires). Used for host
@@ -515,6 +608,33 @@ class PiWebSocket : WebSocketListener() {
     /** PiPerf: log keystroke→frame latency (network + host compose) and clear the
      *  clock. [changed] is the number of rows this frame touched (full size for a
      *  keyframe, diff row count for a diff) — a heavy frame is its own signal. */
+    // ── PiMsgStats: per-type message census ────────────────────────────
+    // Answers "25 messages/s arrive but the mirror only changes ~4 times/s —
+    // where does the rest go?". Splits the inbound stream by `type`, and for
+    // mirror diffs reports how many rows landed below the retained window
+    // (MIRROR_KEEP_LINES) and how many diffs therefore changed nothing at all.
+    // A non-zero noopDiffs means head-trimming is discarding real updates.
+    //   adb shell setprop log.tag.PiMsgStats DEBUG
+    // Reader-thread only, like the other counters here — no synchronization.
+    private val msgCounts = HashMap<String, Int>()
+    private var msgStatsAt = 0L
+    private var diffRowsSeen = 0
+    private var diffRowsBelowWindow = 0
+    private var diffsChangedNothing = 0
+
+    private fun accountMsg(type: String) {
+        if (!Log.isLoggable("PiMsgStats", Log.DEBUG)) return
+        msgCounts[type] = (msgCounts[type] ?: 0) + 1
+        val now = System.currentTimeMillis()
+        if (msgStatsAt == 0L) { msgStatsAt = now; return }
+        if (now - msgStatsAt < 1000) return
+        val census = msgCounts.entries.sortedByDescending { it.value }
+            .joinToString(" ") { "${it.key}=${it.value}" }
+        Log.d("PiMsgStats", "$census | diffRows=$diffRowsSeen below=$diffRowsBelowWindow noopDiffs=$diffsChangedNothing")
+        msgCounts.clear(); diffRowsSeen = 0; diffRowsBelowWindow = 0; diffsChangedNothing = 0
+        msgStatsAt = now
+    }
+
     private fun logEchoRtt(lineCount: Int, changed: Int) {
         val t = lastInputSentNanos
         if (t == 0L) return
@@ -557,6 +677,14 @@ class PiWebSocket : WebSocketListener() {
         // backoff 2s, 4s, 8s, 16s, capped at 32s. Runs on `scope` so it's
         // cancellable and consistent with the rest of the class rather than
         // spawning a raw thread per retry.
+        if (!networkUp && pendingUrl.isNotBlank()) {
+            // No network to retry into. Park in Disconnected (NOT Error) so both
+            // setNetworkAvailable(true) and the foreground resume path treat this
+            // as recoverable; setNetworkAvailable will kick a fresh attempt the
+            // moment connectivity comes back.
+            _s.value = ConnectionStatus.Disconnected
+            return
+        }
         if (retryCount < 10 && pendingUrl.isNotBlank()) {
             retryCount++
             // Reflect the link is down while we back off, instead of leaving the
@@ -642,6 +770,7 @@ class PiWebSocket : WebSocketListener() {
     private fun dispatch(raw: String) {
         val j = JP.p(raw) ?: return
         val tp = Js.gets(j, "type") ?: return
+        accountMsg(tp)
 
         // Per-agent events: route to the right AgentState by event.agentId.
         // Extension stamps agentId on every agent_*/message_*/tool_*/turn_*
@@ -731,13 +860,22 @@ class PiWebSocket : WebSocketListener() {
                 val lines = (j["lines"] as? List<*>)?.filterIsInstance<String>() ?: emptyList()
                 val cur = j["cursor"] as? Map<*, *>
                 val agentId = Js.gets(j, "agentId") ?: ""
-                mirrorBuf = lines.toMutableList()
+                // Keep only the tail: the host owns the full scrollback, and a
+                // long conversation's worth of ANSI rows is tens of MB here.
+                val kept = if (lines.size > com.piremote.tty.MIRROR_KEEP_LINES)
+                    lines.subList(lines.size - com.piremote.tty.MIRROR_KEEP_LINES, lines.size)
+                else lines
+                Snapshot.withMutableSnapshot {
+                    mirrorBuf.clear()
+                    mirrorBuf.addAll(kept)
+                }
+                mirrorDropped = lines.size - kept.size
                 mirrorBufAgent = agentId
                 logEchoRtt(lines.size, lines.size)
                 _mirrorFrame.value = MirrorFrame(
                     seq = (j["seq"] as? Number)?.toInt() ?: 0,
                     agentId = agentId,
-                    lines = lines,
+                    lines = mirrorBuf,
                     cursorRow = (cur?.get("row") as? Number)?.toInt() ?: -1,
                     cursorCol = (cur?.get("col") as? Number)?.toInt() ?: -1,
                     width = (j["width"] as? Number)?.toInt() ?: 80,
@@ -757,13 +895,30 @@ class PiWebSocket : WebSocketListener() {
                         val i = (m["i"] as? Number)?.toInt() ?: return@mapNotNull null
                         i to (m["t"] as? String ?: "")
                     } ?: emptyList()
-                    com.piremote.tty.applyMirrorDiff(mirrorBuf, lineCount, rows)
+                    if (Log.isLoggable("PiMsgStats", Log.DEBUG)) {
+                        // Counted against the PRE-apply dropped count — the call
+                        // below advances it.
+                        val below = rows.count { it.first < mirrorDropped }
+                        diffRowsSeen += rows.size
+                        diffRowsBelowWindow += below
+                        if (rows.isNotEmpty() && below == rows.size) diffsChangedNothing++
+                    }
+                    // One snapshot for the whole diff: composition on the main
+                    // thread sees the frame whole or not at all, and only the
+                    // rows that actually changed are invalidated.
+                    Snapshot.withMutableSnapshot {
+                        mirrorDropped = com.piremote.tty.applyMirrorDiff(
+                            mirrorBuf, lineCount, rows,
+                            dropped = mirrorDropped,
+                            keep = com.piremote.tty.MIRROR_KEEP_LINES,
+                        )
+                    }
                     val cur = j["cursor"] as? Map<*, *>
-                    logEchoRtt(mirrorBuf.size, rows.size)
+                    logEchoRtt(lineCount, rows.size)   // host row count, not our trimmed window
                     _mirrorFrame.value = MirrorFrame(
                         seq = (j["seq"] as? Number)?.toInt() ?: 0,
                         agentId = agentId,
-                        lines = mirrorBuf.toList(),
+                        lines = mirrorBuf,
                         cursorRow = (cur?.get("row") as? Number)?.toInt() ?: -1,
                         cursorCol = (cur?.get("col") as? Number)?.toInt() ?: -1,
                         width = (j["width"] as? Number)?.toInt() ?: 80,
@@ -1649,7 +1804,12 @@ data class BannerMessage(
 data class MirrorFrame(
     val seq: Int,
     val agentId: String,         // which agent's screen this is
-    val lines: List<String>,     // full composed buffer, ANSI-styled
+    // The retained tail of the host's composed buffer, ANSI-styled, one entry per
+    // row. This is the SnapshotStateList PiWebSocket mutates in place — the SAME
+    // instance in every frame, never a per-frame copy. Read it from composition
+    // and Compose invalidates only the rows that changed; do not hold it as a
+    // plain snapshot, and never mutate it outside the reader thread.
+    val lines: List<String>,
     val cursorRow: Int,          // -1 when no cursor
     val cursorCol: Int,
     val width: Int,              // host terminal columns
