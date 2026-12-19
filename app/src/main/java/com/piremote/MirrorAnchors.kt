@@ -68,7 +68,9 @@ object MirrorAnchors {
         // Locate every recent message (assistant AND user — user messages are
         // boundaries that cap an assistant block above the next turn).
         val starts = mutableListOf<Pair<Int, ChatMessage>>() // (lineIdx, msg)
-        for (m in messages.takeLast(20)) {
+        // Window covers the backfilled history as well as live replies; the
+        // durable store caps at 60, so this bounds the per-scan match cost.
+        for (m in messages.takeLast(40)) {
             val frag = fragmentOf(m) ?: continue
             val idx = norm.indexOfLast { it.contains(frag) }
             if (idx >= 0) starts.add(idx to m)

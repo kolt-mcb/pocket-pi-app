@@ -592,6 +592,22 @@ class PiWebSocket : WebSocketListener() {
         sock?.send(json)
     }
 
+    // Per-connection record of agents whose history we've requested, so tab
+    // switches don't re-request (the host walks the whole session per request).
+    private val historyRequested = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Ask the host (or the peer behind it, when [agentId] names one) to
+     *  replay that agent's conversation. The read-aloud anchor scan needs the
+     *  reply TEXT to locate blocks inside the mirror — without history, only
+     *  replies seen live since connect can ever get a 🔊. Blank [agentId] =
+     *  the host's own session. Deduped per agent per connection. */
+    fun requestHistory(agentId: String) {
+        if (historyRequested.add(agentId)) {
+            val target = if (agentId.isBlank()) "" else ",\"agentId\":\"${Js.e(agentId)}\""
+            sock?.send("{\"type\":\"get_history\"$target}")
+        }
+    }
+
     // ── Screen Mirror ──
     /** Subscribe/unsubscribe to composed terminal frames of one agent (blank = host). */
     fun setMirror(on: Boolean, agentId: String = "") {
@@ -656,12 +672,17 @@ class PiWebSocket : WebSocketListener() {
         // the DB-cache restore is allowed to populate the chat (and is overridden
         // when the authoritative history arrives moments later).
         historyApplied = false
+        historyRequested.clear()
         // Capability handshake — FIRST message so it can cancel the host's
         // deferred history replay. This app is mirror-only (it renders the screen
         // mirror, not a message-list scrollback), so the host skips shipping the
         // full conversation history — the bulk of connect latency on a slow
         // link. Hosts that don't know the type ignore it and send history.
         sock?.send("{\"type\":\"client_hello\",\"mirrorOnly\":true,\"diff\":true,\"deflate\":true,\"mirrorImages\":true}")
+        // History is NOT requested here: mirror-only clients skip the
+        // connect-time bulk, and the right history depends on which agent's
+        // mirror is showing — requestHistory(agentId) fires per mirror target
+        // from the chat screen instead.
         // Request the session list on connect. No command list is requested:
         // typing "/" shows pi's own command menu in the mirrored frame.
         sock?.send("{\"type\":\"get_sessions\"}")
@@ -1421,13 +1442,25 @@ class PiWebSocket : WebSocketListener() {
         }
 
         val state = ensureAgent(agentId)
-        state.isSelf = true
+        // History can name the host's self session OR a peer's (relayed) —
+        // only the host's own id marks the self agent.
+        val selfId = _sessions.value.firstOrNull { it.isSelf }?.id
+        state.isSelf = selfId == null || agentId == selfId
         val sid = Js.gets(j, "sessionId")
         if (!sid.isNullOrBlank()) state.sessionId = sid
         // Replace — the host's copy is the source of truth for everything up to
         // the connect point. Live message_*/tool_* events append after this.
         state.messages.value = rebuilt
         historyApplied = true
+        // Seed the durable reply store so the anchor scan can place 🔊 on
+        // historical replies still inside the mirror's scrollback window.
+        // History is the older half; live replies already seen keep the tail.
+        val hist = rebuilt.filter { it.type == MessageToolType.Assistant && it.content.isNotBlank() }
+        if (hist.isNotEmpty()) {
+            val dr = state.durableReplies.value
+            val merged = hist.filter { h -> dr.none { it.content == h.content } } + dr
+            state.durableReplies.value = if (merged.size > 60) merged.takeLast(60) else merged
+        }
 
         // Drop the DB-restore placeholder, if any: its rows are now superseded by
         // this authoritative replay, and leaving it would let handleSessions

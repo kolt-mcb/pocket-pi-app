@@ -158,6 +158,9 @@ class ChatViewModel(private val _ws: PiWebSocket, private val _ctx: Context) : V
     // ── Screen mirror ──
     val mirrorFrame: StateFlow<MirrorFrame?> get() = _ws.mirrorFrameFlow
     fun setMirror(on: Boolean, agentId: String = "") { _ws.setMirror(on, agentId) }
+    /** Replay one agent's history so the anchor scan can place 🔊 on older
+     *  replies (see PiWebSocket.requestHistory). Deduped per connection. */
+    fun requestHistory(agentId: String) { _ws.requestHistory(agentId) }
     fun sendMirrorInput(data: String, agentId: String = "") { _ws.sendMirrorInput(data, agentId) }
 
     // ── On-device voice ──

@@ -888,11 +888,16 @@ fun ChatScreen(
             // Relying on the observer's ON_START alone failed to fire on the initial
             // composition, so the mirror never subscribed until a tab switch.
             vm.setMirror(true, mirrorTarget)
+            // Ask for this agent's history (once per agent per connection): the
+            // read-aloud anchor scan needs reply text to place 🔊 on replies
+            // older than the live event stream. Peer targets are relayed through
+            // the peer; the host dedupes repeat requests itself.
+            vm.requestHistory(mirrorTarget)
             // Then track foreground/background to pause the stream while backgrounded.
             var started = true   // we just subscribed above; skip the add-time ON_START
             val observer = LifecycleEventObserver { _, event ->
                 when (event) {
-                    Lifecycle.Event.ON_START -> if (!started) { vm.setMirror(true, mirrorTarget); started = true }
+                    Lifecycle.Event.ON_START -> if (!started) { vm.setMirror(true, mirrorTarget); vm.requestHistory(mirrorTarget); started = true }
                     Lifecycle.Event.ON_STOP -> { vm.setMirror(false, mirrorTarget); started = false }
                     else -> {}
                 }
