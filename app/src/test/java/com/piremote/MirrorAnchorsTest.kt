@@ -104,4 +104,74 @@ class MirrorAnchorsTest {
         assertNull(MirrorAnchors.fragmentOf(assistant("")))
         assertEquals("Summary of the change", MirrorAnchors.fragmentOf(assistant("**Summary** of the change")))
     }
+
+    @Test
+    fun `checklist widget lines cap the block scan`() {
+        val frame = listOf(
+            "q> ship it",
+            "",
+            "π Shipped. The fix is in and the build is green.",
+            "Tests all pass on the device too.",
+            "",
+            "▓▓▓▓░░░░░░░░░░ 4/4  Inline read-aloud",
+            "✓ #1 Study mirror rendering + frame structure",
+            "✓ #2 Implement assistant-block detection + inline overlay",
+            "✓ #3 Build + test in emulator",
+            "✓ #4 Update APK link + commit",
+            "",
+            "──────",
+        )
+        val anchors = MirrorAnchors.compute(frame, listOf(assistant(
+            "Shipped. The fix is in and the build is green.\nTests all pass on the device too.")))
+        // Anchor on the reply's last line (3), NOT on the checklist.
+        assertEquals(setOf(3), anchors.keys)
+    }
+
+    @Test
+    fun `checklist tool result lines cap the block scan`() {
+        val frame = listOf(
+            "q> mark it done",
+            "",
+            "π Marked. Everything on the list is finished now.",
+            "checklist_update #2 done",
+            "✓ Task #2 → done.",
+            "",
+            "──────",
+        )
+        val anchors = MirrorAnchors.compute(frame, listOf(assistant(
+            "Marked. Everything on the list is finished now.")))
+        // Stops before the "✓ Task #2 → done." result line; anchors on the
+        // tool-call label line directly below the reply.
+        assertEquals(setOf(3), anchors.keys)
+    }
+
+    @Test
+    fun `mid-line checkmarks do not cap the scan`() {
+        val frame = listOf(
+            "q> verify",
+            "",
+            "π Verified each step along the way ✓ and the logs look clean ✓",
+            "all good.",
+            "",
+            "──────",
+        )
+        val anchors = MirrorAnchors.compute(frame, listOf(assistant(
+            "Verified each step along the way ✓ and the logs look clean ✓\nall good.")))
+        assertEquals(setOf(3), anchors.keys)
+    }
+
+    @Test
+    fun `mid-line box corners do not cap the scan`() {
+        val frame = listOf(
+            "q> how do the boxes work",
+            "",
+            "π The borders are ┌└ corners drawn at the margin, and prose",
+            "mentioning them mid-line never ends a block early.",
+            "",
+            "──────",
+        )
+        val anchors = MirrorAnchors.compute(frame, listOf(assistant(
+            "The borders are ┌└ corners drawn at the margin, and prose\nmentioning them mid-line never ends a block early.")))
+        assertEquals(setOf(3), anchors.keys)
+    }
 }

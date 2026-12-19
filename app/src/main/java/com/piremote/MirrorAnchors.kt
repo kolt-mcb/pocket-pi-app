@@ -25,6 +25,12 @@ object MirrorAnchors {
     // the newest message while a turn is running — it must cap the block scan,
     // or the 🔊 lands on the spinner instead of the reply.
     private val LOADER = Regex("[\u2800-\u28FF]\uFE0F?\\s*\\S")
+    // pi-checklist widget: "▓▓▓░░░ 4/4  Title" header + "✓ #1 …"/"○ #2 …"/"◐ #3 …"
+    // item lines (no box borders), pinned above the editor — without these the
+    // block scan runs through the widget and anchors the 🔊 on its last line.
+    // The icon-prefix rule also catches checklist tool results ("✓ Task #5 …").
+    private val WIDGET_HEADER = Regex("^[\u2593\u2591]+\\s*\\d+/\\d+")
+    private val WIDGET_ITEM = Regex("^[\u25CB\u25D0\u2713\u25E6\u25CF]\\s")
 
     /** ANSI-stripped, whitespace-collapsed line text for matching. */
     fun normalize(s: String): String =
@@ -78,8 +84,11 @@ object MirrorAnchors {
             while (i < limit) {
                 val l = norm[i]
                 val isOtherStart = starts.any { it.second.id != msg.id && it.first == i }
+                // Box corners only count at line start (column 0) — prose that
+                // quotes ┌└ mid-line must not end a block early.
                 if (isOtherStart || RULE.containsMatchIn(l) || LOADER.containsMatchIn(l) ||
-                    l.contains('┌') || l.contains('└')) break
+                    WIDGET_HEADER.containsMatchIn(l) || WIDGET_ITEM.containsMatchIn(l) ||
+                    l.startsWith('┌') || l.startsWith('└') || l.startsWith('┐') || l.startsWith('┘')) break
                 if (l.isNotBlank()) end = i
                 i++
             }
