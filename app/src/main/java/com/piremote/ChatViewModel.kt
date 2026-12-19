@@ -26,8 +26,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.sample
 import com.piremote.db.ChatDatabase
@@ -161,10 +159,10 @@ class ChatViewModel(private val _ws: PiWebSocket, private val _ctx: Context) : V
 
     // ── On-device voice ──
     /**
-     * Read-aloud engine behind the floating 🔊 chip on the mirror. Phone-only:
-     * the button is an app overlay, so the desktop terminal renders nothing.
-     * Speaks the latest assistant message ([lastAssistantSpeech]) from the
-     * structured event stream the host already broadcasts.
+     * Read-aloud engine behind the per-reply 🔊 buttons in the reply strip.
+     * Phone-only: pure app chrome, so the desktop terminal renders nothing.
+     * Speaks assistant replies from the structured event stream the host
+     * already broadcasts.
      */
     val tts = TtsPlayer(_ctx)
 
@@ -223,16 +221,6 @@ class ChatViewModel(private val _ws: PiWebSocket, private val _ctx: Context) : V
         hostDirs = _ws.hostDirsFlow,
         hostDirsError = _ws.hostDirsErrorFlow,
     )
-
-    /**
-     * What the floating read-aloud chip would speak: the most recent assistant
-     * message with speakable content. Null when nothing is available → chip hides.
-     */
-    val lastAssistantSpeech: StateFlow<Pair<String, String>?> = st.messages.map { msgs ->
-        msgs.lastOrNull { it.type == MessageToolType.Assistant &&
-            TtsPlayer.stripForSpeech(it.content).isNotBlank() }
-            ?.let { it.id to it.content }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     fun setSelectedSession(id: String) {
         _selectedSession.value = id

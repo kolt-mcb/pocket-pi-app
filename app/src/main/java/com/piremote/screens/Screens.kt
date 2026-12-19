@@ -965,13 +965,14 @@ fun ChatScreen(
                     )
                 }
             }
-            // Floating read-aloud chip: phone-only by construction — it is an
-            // app overlay on the mirror, so the desktop terminal never renders
-            // anything. Speaks the latest assistant message via on-device TTS.
-            ReadAloudChip(
-                vm = vm,
-                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 18.dp),
-            )
+        }
+
+        // Reply strip: one in-line row per recent agent reply with a small 🔊
+        // to read it aloud on-device. Phone-only by construction — the mirror
+        // above renders the terminal exactly as the desktop sees it; this strip
+        // is app chrome below it. Hidden entirely when there is nothing to say.
+        if (status is ConnectionStatus.Connected) {
+            ReplyStrip(vm = vm)
         }
 
         // Type straight into pi's terminal: a special-key row (esc/ctrl/alt/arrows)
@@ -1153,61 +1154,97 @@ fun sessionTime(ts: Long): String {
     return fullTimeFormat.format(java.util.Date(ts))
 }
 
-
-// ── Floating read-aloud chip ───────────────────────────────────────────
+// ── Reply strip (per-reply read-aloud) ────────────────────────────────
 
 /**
- * Floating "read aloud" chip that hovers over the terminal mirror. Tap to
- * speak the latest assistant message on-device (TextToSpeech); tap again to
- * stop. Phone-only by construction: it is an app overlay, so the desktop
- * terminal renders nothing and the host protocol is untouched.
+ * Slim strip between the mirror and the keyboard bar: one in-line row per
+ * recent agent reply (assistant text only — never thinking, never tool
+ * output), each ending with a small 🔊. Tap to speak that reply on-device
+ * (TextToSpeech); tap again to stop. Phone-only by construction: pure app
+ * chrome below the mirror, so the desktop terminal renders nothing.
  *
- * Hides entirely while there is nothing to speak (no assistant message yet).
+ * Hides entirely when there are no speakable replies.
  */
 @Composable
-fun ReadAloudChip(vm: ChatViewModel, modifier: Modifier = Modifier) {
-    val speech by vm.lastAssistantSpeech.collectAsState()
+fun ReplyStrip(vm: ChatViewModel) {
+    val messages by vm.st.messages.collectAsState()
     val speakingId by vm.tts.speakingId.collectAsState()
-    val progress by vm.tts.progress.collectAsState()
-    val speaking = speakingId != null
 
     // Leaving the chat (session switch, disconnect) takes the voice with it.
     DisposableEffect(Unit) { onDispose { vm.tts.stop() } }
 
-    if (speech == null && !speaking) return
-
-    Box(modifier = modifier.size(56.dp), contentAlignment = Alignment.Center) {
-        if (speaking) {
-            // Thin progress ring hugging the button while speech plays.
-            CircularProgressIndicator(
-                progress = { progress },
-                modifier = Modifier.size(56.dp),
-                color = accent,
-                trackColor = accent.copy(alpha = 0.15f),
-                strokeWidth = 2.5.dp,
-            )
-        }
-        Box(
-            modifier = Modifier
-                .size(46.dp)
-                .clip(CircleShape)
-                .background(bgSecondary.copy(alpha = 0.94f), CircleShape)
-                .border(1.5.dp, if (speaking) accent else border, CircleShape)
-                .clickable(
-                    role = Role.Button,
-                    onClickLabel = if (speaking) "stop reading aloud" else "read latest reply aloud",
-                ) {
-                    if (speaking) vm.tts.stop()
-                    else speech?.let { (id, text) -> vm.tts.speak(id, text) }
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                if (speaking) "■" else "🔊",
-                color = if (speaking) accent else textSecondary,
-                fontFamily = piMono,
-                fontSize = if (speaking) 14.sp else 17.sp,
-            )
+    // Newest last (chat order), most recent few only; skip anything the
+    // speech-stripper would render as empty (e.g. pure code fences).
+    val rows = remember(messages) {
+        messages.filter {
+            it.type == MessageToolType.Assistant &&
+                TtsPlayer.stripForSpeech(it.content).isNotBlank()
+        }.takeLast(3).map { msg ->
+            ReplyRow(msg.id, TtsPlayer.stripForSpeech(msg.content))
         }
     }
+    if (rows.isEmpty()) return
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(bgSecondary)
+            .border(1.dp, border, RoundedCornerShape(0.dp)),
+    ) {
+        rows.forEach { row ->
+            val speaking = speakingId == row.id
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("π", color = accent, fontFamily = piMono, fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold)
+                Text(
+                    row.preview,
+                    color = textSecondary,
+                    fontFamily = piMono,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(CircleShape)
+                        .border(1.dp, if (speaking) accent else border, CircleShape)
+                        .background(
+                            if (speaking) accent.copy(alpha = 0.15f) else bg,
+                            CircleShape,
+                        )
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = if (speaking) "stop reading aloud" else "read aloud",
+                        ) {
+                            if (speaking) vm.tts.stop()
+                            else vm.tts.speak(row.id, row.full)
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (speaking) "■" else "🔊",
+                        color = if (speaking) accent else textSecondary,
+                        fontFamily = piMono,
+                        fontSize = if (speaking) 10.sp else 11.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** One speakable agent reply: id + display preview + full speech text. */
+private data class ReplyRow(val id: String, val full: String) {
+    /** First line of the speech text, capped for the single-line row. */
+    val preview: String = full.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        .take(90)
 }
