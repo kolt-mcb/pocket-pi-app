@@ -381,6 +381,9 @@ fun MirrorSurface(
                             // the pointer handler above, never sent as SGR clicks).
                             if (anchor != null) {
                                 val on = speakingId == anchor.msgId
+                                // Bare glyph, no backing pill — the row keeps its
+                                // own terminal background exactly as the desktop
+                                // renders it.
                                 Text(
                                     if (on) "■" else "\uD83D\uDD0A",
                                     color = if (on) accent else textSecondary,
@@ -388,9 +391,7 @@ fun MirrorSurface(
                                     fontSize = 10.sp,
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)
-                                        .padding(end = 8.dp)
-                                        .background(bg.copy(alpha = 0.85f), CircleShape)
-                                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                                        .padding(end = 8.dp),
                                 )
                             }
                         }
