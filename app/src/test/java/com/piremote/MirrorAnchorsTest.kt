@@ -174,4 +174,44 @@ class MirrorAnchorsTest {
             "The borders are ┌└ corners drawn at the margin, and prose\nmentioning them mid-line never ends a block early.")))
         assertEquals(setOf(3), anchors.keys)
     }
+
+    @Test
+    fun `command echo line ends an interleaved preamble block`() {
+        // A one-line preamble followed by tool output: the "  $ cmd" echo is
+        // the boundary, so the icon lands on the preamble line itself.
+        val frame = listOf(
+            "Reading the current plumbing first:",
+            "  \$ BT=~/Android/Sdk/build-tools/35.0.0; ADB=adb",
+            "package path: app/build/outputs",
+            "signed ok",
+            "",
+            "──────────────────────────────────",
+        )
+        val anchors = MirrorAnchors.compute(frame, listOf(assistant("Reading the current plumbing first:")))
+        assertEquals(setOf(0), anchors.keys)
+    }
+
+    @Test
+    fun `no anchor when the scan hits the cap without a boundary`() {
+        // Hundreds of unbounded lines after the match (tool output with no
+        // command echoes, rules, widgets, or loaders): the block end is
+        // unknowable — draw nothing rather than misplace the icon.
+        val frame = mutableListOf("Preamble text that matches the message fragment")
+        repeat(450) { frame.add("tool output line $it with no structural markers") }
+        val anchors = MirrorAnchors.compute(frame, listOf(assistant("Preamble text that matches the message fragment")))
+        assertTrue(anchors.isEmpty())
+    }
+
+    @Test
+    fun `tail-of-buffer reply anchors without a boundary below`() {
+        // The freshest reply sits at the buffer tail (spinner/widgets not yet
+        // rendered): a short tail needs no boundary to be confident.
+        val frame = listOf(
+            "──────────────────────────────────",
+            "Done. All twelve tests pass now, green across the board.",
+        )
+        val anchors = MirrorAnchors.compute(frame, listOf(assistant(
+            "Done. All twelve tests pass now, green across the board.")))
+        assertEquals(setOf(1), anchors.keys)
+    }
 }

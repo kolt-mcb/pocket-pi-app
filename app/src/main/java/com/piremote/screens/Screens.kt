@@ -975,6 +975,7 @@ fun ChatScreen(
                 }
                 if (!settled && !backstop) continue
                 val res = withContext(Dispatchers.Default) { MirrorAnchors.compute(f.lines, reps) }
+                android.util.Log.d("Anchors", "scan: reps=${reps.size} frame=${f.lines.size} anchors=${res.keys}")
                 if (res != speakerAnchors) speakerAnchors = res
                 lastScanMs = System.currentTimeMillis()
             }

@@ -31,6 +31,9 @@ object MirrorAnchors {
     // The icon-prefix rule also catches checklist tool results ("✓ Task #5 …").
     private val WIDGET_HEADER = Regex("^[\u2593\u2591]+\\s*\\d+/\\d+")
     private val WIDGET_ITEM = Regex("^[\u25CB\u25D0\u2713\u25E6\u25CF]\\s")
+    // Tool-call command echo ("  $ cmd ..."): pi renders each tool call's
+    // command line; it marks where tool output begins after a text block.
+    private val CMD_ECHO = Regex("^\\s*\\$\\s\\S")
 
     /** ANSI-stripped, whitespace-collapsed line text for matching. */
     fun normalize(s: String): String =
@@ -80,18 +83,31 @@ object MirrorAnchors {
             // the button hundreds of lines away from the reply.
             val limit = minOf(norm.size, start + 400)
             var end = -1
+            var hitBoundary = false
             var i = start + 1
             while (i < limit) {
                 val l = norm[i]
                 val isOtherStart = starts.any { it.second.id != msg.id && it.first == i }
                 // Box corners only count at line start (column 0) — prose that
-                // quotes ┌└ mid-line must not end a block early.
+                // quotes ┌└ mid-line must not end a block early. Tool-call
+                // command echoes ("  $ cmd") end a block too: interleaved
+                // preamble text stops exactly where the tool output begins.
                 if (isOtherStart || RULE.containsMatchIn(l) || LOADER.containsMatchIn(l) ||
                     WIDGET_HEADER.containsMatchIn(l) || WIDGET_ITEM.containsMatchIn(l) ||
-                    l.startsWith('┌') || l.startsWith('└') || l.startsWith('┐') || l.startsWith('┘')) break
+                    CMD_ECHO.containsMatchIn(l) ||
+                    l.startsWith('┌') || l.startsWith('└') || l.startsWith('┐') || l.startsWith('┘')) {
+                    hitBoundary = true; break
+                }
                 if (l.isNotBlank()) end = i
                 i++
             }
+            // No boundary within the cap means we can't tell where the block
+            // truly ends (e.g. a one-line preamble followed by hundreds of
+            // unbounded tool-output lines) — draw nothing rather than put the
+            // icon on unrelated content hundreds of lines below. The exception:
+            // a reply at the very tail of the buffer needs no boundary below.
+            val tailOfBuffer = norm.size - start <= 30
+            if (!hitBoundary && !tailOfBuffer) continue
             // Single-line replies (or a boundary right below the match) anchor
             // on the matched line itself.
             val anchorLine = if (end > start) end else start
