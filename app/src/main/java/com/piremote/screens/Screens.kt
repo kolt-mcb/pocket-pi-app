@@ -736,7 +736,10 @@ fun SessionCard(
 // ── Pi Terminal Header ─────────────────────────────────────────────────
 
 @Composable
-fun PiHeader(status: ConnectionStatus, busy: Boolean, disconnect: () -> Unit, title: String? = null) {
+fun PiHeader(
+    status: ConnectionStatus, busy: Boolean, disconnect: () -> Unit, title: String? = null,
+    onToggleTranscript: (() -> Unit)? = null, transcriptOn: Boolean = false,
+) {
     Column(modifier = Modifier.fillMaxWidth().background(bgSecondary)) {
         HorizontalDivider(color = border, thickness = 1.dp)
         Row(
@@ -760,14 +763,29 @@ fun PiHeader(status: ConnectionStatus, busy: Boolean, disconnect: () -> Unit, ti
                 )
                 if (busy) Text("(◉ thinking)", color = thinkingBorder, fontFamily = piMono, fontSize = 10.sp, fontStyle = FontStyle.Italic)
             }
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .border(1.dp, error, RoundedCornerShape(0.dp))
-                    .clickable(role = Role.Button, onClickLabel = "disconnect from host") { disconnect() }
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                Text("[Disconnect]", color = error, fontFamily = piMono, fontSize = 10.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (onToggleTranscript != null) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .border(1.dp, if (transcriptOn) accent else border, RoundedCornerShape(0.dp))
+                            .clickable(role = Role.Button, onClickLabel = "toggle transcript view") { onToggleTranscript() }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(if (transcriptOn) "[Mirror]" else "[Transcript]",
+                            color = if (transcriptOn) accent else textSecondary,
+                            fontFamily = piMono, fontSize = 10.sp)
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .border(1.dp, error, RoundedCornerShape(0.dp))
+                        .clickable(role = Role.Button, onClickLabel = "disconnect from host") { disconnect() }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text("[Disconnect]", color = error, fontFamily = piMono, fontSize = 10.sp)
+                }
             }
         }
     }
@@ -863,6 +881,11 @@ fun ChatScreen(
         // widgets, footer), so we suppress the app's duplicate chrome below to
         // avoid a second "Working..." spinner and stray separators.
         val mirrorFrame by vm.mirrorFrame.collectAsState()
+        val viewMode by vm.viewMode.collectAsState()
+        val transcriptMessages by vm.st.messages.collectAsState()
+        // Mirror frames are only wanted while the mirror is actually visible —
+        // in transcript mode the structured message stream already carries
+        // everything, and skipping the frame pump saves the metered link.
         // Terminal text size, pinch-adjustable and persisted across launches.
         val ttyFontSp by vm.ttyFontSp.collectAsState()
         val selfId = sessions.firstOrNull { it.isSelf }?.id
@@ -878,7 +901,8 @@ fun ChatScreen(
         // on ON_STOP and re-subscribe on ON_START (the host sends an immediate
         // snapshot on subscribe, so the view refreshes at once on return).
         val lifecycleOwner = LocalLifecycleOwner.current
-        DisposableEffect(mirrorTarget, lifecycleOwner) {
+        DisposableEffect(mirrorTarget, viewMode, lifecycleOwner) {
+            if (viewMode == ViewMode.Transcript) return@DisposableEffect onDispose { }
             // Subscribe immediately on (re)compose — we're in the foreground here.
             // Relying on the observer's ON_START alone failed to fire on the initial
             // composition, so the mirror never subscribed until a tab switch.
@@ -903,7 +927,9 @@ fun ChatScreen(
         }
 
         Column(modifier = Modifier.fillMaxSize().background(bg).imePadding()) {
-        PiHeader(status, busy, { vm.disconnect() }, uiTitle?.take(30))
+        PiHeader(status, busy, { vm.disconnect() }, uiTitle?.take(30),
+            onToggleTranscript = { vm.toggleViewMode() },
+            transcriptOn = viewMode == ViewMode.Transcript)
 
         // Host notify() messages and dropped-send warnings.
         if (notifyBanners.isNotEmpty()) {
@@ -934,7 +960,14 @@ fun ChatScreen(
         // The mirror IS the session view — it renders pi's whole screen (status,
         // widgets, loader, footer). A neutral placeholder shows until the first
         // frame arrives (no UI flash).
-        BoxWithConstraints(modifier = Modifier.weight(1f)) {
+        if (viewMode == ViewMode.Transcript) {
+            TranscriptScreen(
+                vm = vm,
+                messages = transcriptMessages,
+                busy = busy,
+                modifier = Modifier.weight(1f),
+            )
+        } else BoxWithConstraints(modifier = Modifier.weight(1f)) {
             // Measured monospace metrics feed the host so it renders at our width.
             // Pinching the mirror changes ttyFontSp, which re-measures the grid and
             // reports the new column count, so pi re-composes at the new size.

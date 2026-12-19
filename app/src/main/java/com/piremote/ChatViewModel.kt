@@ -51,6 +51,9 @@ sealed class ConnectionStatus {
 
 /** Which sub-screen to show while connected */
 enum class ConnectedScreen { Chat, Sessions }
+
+/** How the connected session view renders: raw terminal mirror or chat bubbles. */
+enum class ViewMode { Mirror, Transcript }
 enum class MessageToolType { User, Assistant, ToolResult, Streaming, Thinking, Custom }
 object MsgId {
     private val counter = AtomicInteger(0)
@@ -153,6 +156,19 @@ class ChatViewModel(private val _ws: PiWebSocket, private val _ctx: Context) : V
     val mirrorFrame: StateFlow<MirrorFrame?> get() = _ws.mirrorFrameFlow
     fun setMirror(on: Boolean, agentId: String = "") { _ws.setMirror(on, agentId) }
     fun sendMirrorInput(data: String, agentId: String = "") { _ws.sendMirrorInput(data, agentId) }
+
+    // ── View mode + on-device voice ──
+    private val _viewMode = MutableStateFlow(ViewMode.Mirror)
+    val viewMode: StateFlow<ViewMode> = _viewMode
+
+    /** Read-aloud engine (per-message 🔊 in the transcript). Phone-only. */
+    val tts = TtsPlayer(_ctx)
+
+    /** Mirror ⇄ transcript. Leaves speech behind when switching away. */
+    fun toggleViewMode() {
+        _viewMode.value = if (_viewMode.value == ViewMode.Mirror) ViewMode.Transcript else ViewMode.Mirror
+        tts.stop()
+    }
 
     // ── Terminal text size (pinch-to-zoom on the mirror) ──
     private val _ttyFontSp = MutableStateFlow(TTY_FONT_SP_DEFAULT)
