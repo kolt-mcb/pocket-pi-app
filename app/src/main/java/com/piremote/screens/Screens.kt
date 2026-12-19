@@ -60,7 +60,9 @@ import com.piremote.tty.parseToolArgs
 import com.piremote.tty.parseWriteContent
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 // ── Pi Terminal Font Family ────────────────────────────────────────────
@@ -935,6 +937,22 @@ fun ChatScreen(
             keyboardController?.show()
         }
 
+        // Inline read-aloud anchors: locate assistant replies inside the mirror
+        // grid so MirrorSurface can draw a small 🔊 at the end of each block.
+        // Recomputed when the message stream changes (a reply finishing) — not
+        // per frame — and off the main thread (it scans the whole scrollback).
+        val messagesForAnchors by vm.st.messages.collectAsState()
+        val currentFrameForAnchors by rememberUpdatedState(liveFrame)
+        var speakerAnchors by remember { mutableStateOf(emptyMap<Int, SpeakerAnchor>()) }
+        val ttsSpeakingId by vm.tts.speakingId.collectAsState()
+        LaunchedEffect(messagesForAnchors, mirrorTarget, liveFrame != null) {
+            val f = currentFrameForAnchors
+            speakerAnchors = if (f == null) emptyMap()
+            else withContext(Dispatchers.Default) {
+                MirrorAnchors.compute(f.lines, messagesForAnchors)
+            }
+        }
+
         // The mirror IS the session view — it renders pi's whole screen (status,
         // widgets, loader, footer). A neutral placeholder shows until the first
         // frame arrives (no UI flash).
@@ -954,6 +972,12 @@ fun ChatScreen(
                     fontSize = ttyFont,
                     onZoom = { vm.zoomTtyFont(it) },
                     onZoomEnd = { vm.saveTtyFontSp() },
+                    speakers = speakerAnchors,
+                    speakingId = ttsSpeakingId,
+                    onSpeak = { id, text ->
+                        if (vm.tts.speakingId.value == id) vm.tts.stop()
+                        else vm.tts.speak(id, text)
+                    },
                 )
             } else {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -965,14 +989,6 @@ fun ChatScreen(
                     )
                 }
             }
-        }
-
-        // Reply strip: one in-line row per recent agent reply with a small 🔊
-        // to read it aloud on-device. Phone-only by construction — the mirror
-        // above renders the terminal exactly as the desktop sees it; this strip
-        // is app chrome below it. Hidden entirely when there is nothing to say.
-        if (status is ConnectionStatus.Connected) {
-            ReplyStrip(vm = vm)
         }
 
         // Type straight into pi's terminal: a special-key row (esc/ctrl/alt/arrows)
@@ -1152,99 +1168,4 @@ fun sessionTime(ts: Long): String {
         return "${h}h ${m}m ago"
     }
     return fullTimeFormat.format(java.util.Date(ts))
-}
-
-// ── Reply strip (per-reply read-aloud) ────────────────────────────────
-
-/**
- * Slim strip between the mirror and the keyboard bar: one in-line row per
- * recent agent reply (assistant text only — never thinking, never tool
- * output), each ending with a small 🔊. Tap to speak that reply on-device
- * (TextToSpeech); tap again to stop. Phone-only by construction: pure app
- * chrome below the mirror, so the desktop terminal renders nothing.
- *
- * Hides entirely when there are no speakable replies.
- */
-@Composable
-fun ReplyStrip(vm: ChatViewModel) {
-    val messages by vm.st.messages.collectAsState()
-    val speakingId by vm.tts.speakingId.collectAsState()
-
-    // Leaving the chat (session switch, disconnect) takes the voice with it.
-    DisposableEffect(Unit) { onDispose { vm.tts.stop() } }
-
-    // Newest last (chat order), most recent few only; skip anything the
-    // speech-stripper would render as empty (e.g. pure code fences).
-    val rows = remember(messages) {
-        messages.filter {
-            it.type == MessageToolType.Assistant &&
-                TtsPlayer.stripForSpeech(it.content).isNotBlank()
-        }.takeLast(3).map { msg ->
-            ReplyRow(msg.id, TtsPlayer.stripForSpeech(msg.content))
-        }
-    }
-    if (rows.isEmpty()) return
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(bgSecondary)
-            .border(1.dp, border, RoundedCornerShape(0.dp)),
-    ) {
-        rows.forEach { row ->
-            val speaking = speakingId == row.id
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("π", color = accent, fontFamily = piMono, fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold)
-                Text(
-                    row.preview,
-                    color = textSecondary,
-                    fontFamily = piMono,
-                    fontSize = 10.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Box(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(CircleShape)
-                        .border(1.dp, if (speaking) accent else border, CircleShape)
-                        .background(
-                            if (speaking) accent.copy(alpha = 0.15f) else bg,
-                            CircleShape,
-                        )
-                        .clickable(
-                            role = Role.Button,
-                            onClickLabel = if (speaking) "stop reading aloud" else "read aloud",
-                        ) {
-                            if (speaking) vm.tts.stop()
-                            else vm.tts.speak(row.id, row.full)
-                        }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        if (speaking) "■" else "🔊",
-                        color = if (speaking) accent else textSecondary,
-                        fontFamily = piMono,
-                        fontSize = if (speaking) 10.sp else 11.sp,
-                    )
-                }
-            }
-        }
-    }
-}
-
-/** One speakable agent reply: id + display preview + full speech text. */
-private data class ReplyRow(val id: String, val full: String) {
-    /** First line of the speech text, capped for the single-line row. */
-    val preview: String = full.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
-        .take(90)
 }

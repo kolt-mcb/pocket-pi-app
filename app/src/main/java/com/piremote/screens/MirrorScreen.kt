@@ -2,6 +2,7 @@ package com.piremote.screens
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroidSize
@@ -20,7 +21,9 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -41,11 +44,14 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.piremote.MirrorFrame
+import com.piremote.SpeakerAnchor
 import com.piremote.theme.accent
 import com.piremote.theme.bg
 import com.piremote.theme.textMuted
+import com.piremote.theme.textSecondary
 import com.piremote.tty.AnsiStyle
 import com.piremote.tty.MirrorItem
 import com.piremote.tty.TtyBlock
@@ -142,6 +148,13 @@ fun MirrorSurface(
     fontSize: TextUnit = 12.sp,
     onZoom: (Float) -> Unit = {},
     onZoomEnd: () -> Unit = {},
+    // Inline read-aloud anchors (phone-only): grid line → reply to speak.
+    // The 🔊/■ glyph is drawn in the anchored line's right margin and taps in
+    // that zone speak instead of forwarding an SGR click. No extra rows, so
+    // the tap→SGR coordinate mapping is untouched.
+    speakers: Map<Int, SpeakerAnchor> = emptyMap(),
+    speakingId: String? = null,
+    onSpeak: (msgId: String, text: String) -> Unit = { _, _ -> },
 ) {
     val density = LocalDensity.current
     val uriHandler = LocalUriHandler.current
@@ -194,6 +207,10 @@ fun MirrorSurface(
     // through this state so they see the frame of the moment they act, not the
     // one captured when their effect launched.
     val currentFrame by rememberUpdatedState(frame)
+    // Same staleness guard for the read-aloud anchors: the tap handler is keyed
+    // on width/height only, so it must read anchors/callbacks through state.
+    val currentSpeakers by rememberUpdatedState(speakers)
+    val currentOnSpeak by rememberUpdatedState(onSpeak)
     // snapshotFlow rather than keying an effect on isScrollInProgress: a key
     // read here in composition would recompose the whole surface on every
     // scroll start/stop.
@@ -258,6 +275,17 @@ fun MirrorSurface(
                             down.position.y >= it.offset && down.position.y < it.offset + it.size
                         }
                         val lineIdx = hit?.index ?: listState.firstVisibleItemIndex
+                        // Tap in the right margin of an anchored line → read that
+                        // reply aloud (or stop) instead of clicking the terminal.
+                        // Pixel-space zone (~last 100px of the drawn line) so it
+                        // always covers the glyph regardless of cell rounding.
+                        val col0 = (down.position.x / cellWidth).toInt() // 0-based
+                        val anchor = currentSpeakers[lineIdx]
+                        val drawnRight = minOf(size.width.toFloat(), f.width * cellWidth)
+                        if (anchor != null && down.position.x >= drawnRight - 100f) {
+                            currentOnSpeak(anchor.msgId, anchor.text)
+                            return@awaitEachGesture
+                        }
                         val tapped = f.lines.getOrNull(lineIdx)?.let { parseMirrorLine(it) }
                         if (tapped is MirrorItem.Img) {
                             // Tap on an inline image → open the viewer (zoom + save),
@@ -302,6 +330,7 @@ fun MirrorSurface(
                 val item = remember(raw) { parseMirrorLine(raw) }
                 when (item) {
                     is MirrorItem.Line -> {
+                        val anchor = speakers[idx]
                         val segs = item.segments
                         // Base ANSI styling, then overlay accent + underline on any
                         // link runs (OSC 8 or detected URLs) so they look tappable.
@@ -317,35 +346,54 @@ fun MirrorSurface(
                                 )
                             }
                         }
-                        Text(
-                            text = styled,
-                            style = lineStyle,
-                            softWrap = false,
-                            maxLines = 1,
-                            overflow = TextOverflow.Clip,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(cellHeight)
-                                // Paint each run's background ourselves, full row
-                                // height and edge-to-edge, so background-filled rows
-                                // tile with no gap. SpanStyle backgrounds only cover
-                                // the tight text box, which left 1px seams between
-                                // rows (the faint horizontal lines).
-                                .drawBehind {
-                                    var x = 0f
-                                    for ((text, st) in segs) {
-                                        val w = text.length * cellWidth
-                                        if (st.bgR >= 0) {
-                                            drawRect(
-                                                color = Color(st.bgR / 255f, st.bgG / 255f, st.bgB / 255f),
-                                                topLeft = Offset(x, 0f),
-                                                size = Size(w, size.height),
-                                            )
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = styled,
+                                style = lineStyle,
+                                softWrap = false,
+                                maxLines = 1,
+                                overflow = TextOverflow.Clip,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(cellHeight)
+                                    // Paint each run's background ourselves, full row
+                                    // height and edge-to-edge, so background-filled rows
+                                    // tile with no gap. SpanStyle backgrounds only cover
+                                    // the tight text box, which left 1px seams between
+                                    // rows (the faint horizontal lines).
+                                    .drawBehind {
+                                        var x = 0f
+                                        for ((text, st) in segs) {
+                                            val w = text.length * cellWidth
+                                            if (st.bgR >= 0) {
+                                                drawRect(
+                                                    color = Color(st.bgR / 255f, st.bgG / 255f, st.bgB / 255f),
+                                                    topLeft = Offset(x, 0f),
+                                                    size = Size(w, size.height),
+                                                )
+                                            }
+                                            x += w
                                         }
-                                        x += w
-                                    }
-                                },
-                        )
+                                    },
+                            )
+                            // Inline read-aloud glyph in the line's right margin
+                            // (phone-only overlay; taps there are intercepted by
+                            // the pointer handler above, never sent as SGR clicks).
+                            if (anchor != null) {
+                                val on = speakingId == anchor.msgId
+                                Text(
+                                    if (on) "■" else "\uD83D\uDD0A",
+                                    color = if (on) accent else textSecondary,
+                                    fontFamily = piMono,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .padding(end = 8.dp)
+                                        .background(bg.copy(alpha = 0.85f), CircleShape)
+                                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
                     }
                     is MirrorItem.Img -> MirrorImageItem(item.image)
                 }
