@@ -211,6 +211,19 @@ fun MirrorSurface(
     // on width/height only, so it must read anchors/callbacks through state.
     val currentSpeakers by rememberUpdatedState(speakers)
     val currentOnSpeak by rememberUpdatedState(onSpeak)
+    // Telemetry: does the anchor map reach the surface, and which anchors are
+    // actually on screen? (Diagnosing "scan says anchored, UI shows nothing".)
+    LaunchedEffect(speakers, frame.lines.size) {
+        android.util.Log.d("Anchors", "surface: speakers=${speakers.keys} lines=${frame.lines.size}")
+    }
+    LaunchedEffect(speakers, listState) {
+        snapshotFlow {
+            val vis = listState.layoutInfo.visibleItemsInfo.map { it.index }.toSet()
+            speakers.keys.filter { it in vis }
+        }.collect { vis ->
+            android.util.Log.d("Anchors", "surface: visible-anchors=$vis")
+        }
+    }
     // snapshotFlow rather than keying an effect on isScrollInProgress: a key
     // read here in composition would recompose the whole surface on every
     // scroll start/stop.
