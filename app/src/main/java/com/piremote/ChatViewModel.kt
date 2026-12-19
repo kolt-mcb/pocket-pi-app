@@ -24,7 +24,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.sample
 import com.piremote.db.ChatDatabase
@@ -53,7 +56,6 @@ sealed class ConnectionStatus {
 enum class ConnectedScreen { Chat, Sessions }
 
 /** How the connected session view renders: raw terminal mirror or chat bubbles. */
-enum class ViewMode { Mirror, Transcript }
 enum class MessageToolType { User, Assistant, ToolResult, Streaming, Thinking, Custom }
 object MsgId {
     private val counter = AtomicInteger(0)
@@ -157,18 +159,14 @@ class ChatViewModel(private val _ws: PiWebSocket, private val _ctx: Context) : V
     fun setMirror(on: Boolean, agentId: String = "") { _ws.setMirror(on, agentId) }
     fun sendMirrorInput(data: String, agentId: String = "") { _ws.sendMirrorInput(data, agentId) }
 
-    // ── View mode + on-device voice ──
-    private val _viewMode = MutableStateFlow(ViewMode.Mirror)
-    val viewMode: StateFlow<ViewMode> = _viewMode
-
-    /** Read-aloud engine (per-message 🔊 in the transcript). Phone-only. */
+    // ── On-device voice ──
+    /**
+     * Read-aloud engine behind the floating 🔊 chip on the mirror. Phone-only:
+     * the button is an app overlay, so the desktop terminal renders nothing.
+     * Speaks the latest assistant message ([lastAssistantSpeech]) from the
+     * structured event stream the host already broadcasts.
+     */
     val tts = TtsPlayer(_ctx)
-
-    /** Mirror ⇄ transcript. Leaves speech behind when switching away. */
-    fun toggleViewMode() {
-        _viewMode.value = if (_viewMode.value == ViewMode.Mirror) ViewMode.Transcript else ViewMode.Mirror
-        tts.stop()
-    }
 
     // ── Terminal text size (pinch-to-zoom on the mirror) ──
     private val _ttyFontSp = MutableStateFlow(TTY_FONT_SP_DEFAULT)
@@ -225,6 +223,16 @@ class ChatViewModel(private val _ws: PiWebSocket, private val _ctx: Context) : V
         hostDirs = _ws.hostDirsFlow,
         hostDirsError = _ws.hostDirsErrorFlow,
     )
+
+    /**
+     * What the floating read-aloud chip would speak: the most recent assistant
+     * message with speakable content. Null when nothing is available → chip hides.
+     */
+    val lastAssistantSpeech: StateFlow<Pair<String, String>?> = st.messages.map { msgs ->
+        msgs.lastOrNull { it.type == MessageToolType.Assistant &&
+            TtsPlayer.stripForSpeech(it.content).isNotBlank() }
+            ?.let { it.id to it.content }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     fun setSelectedSession(id: String) {
         _selectedSession.value = id

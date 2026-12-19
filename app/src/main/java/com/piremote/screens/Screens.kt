@@ -738,7 +738,6 @@ fun SessionCard(
 @Composable
 fun PiHeader(
     status: ConnectionStatus, busy: Boolean, disconnect: () -> Unit, title: String? = null,
-    onToggleTranscript: (() -> Unit)? = null, transcriptOn: Boolean = false,
 ) {
     Column(modifier = Modifier.fillMaxWidth().background(bgSecondary)) {
         HorizontalDivider(color = border, thickness = 1.dp)
@@ -764,19 +763,6 @@ fun PiHeader(
                 if (busy) Text("(◉ thinking)", color = thinkingBorder, fontFamily = piMono, fontSize = 10.sp, fontStyle = FontStyle.Italic)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (onToggleTranscript != null) {
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .border(1.dp, if (transcriptOn) accent else border, RoundedCornerShape(0.dp))
-                            .clickable(role = Role.Button, onClickLabel = "toggle transcript view") { onToggleTranscript() }
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Text(if (transcriptOn) "[Mirror]" else "[Transcript]",
-                            color = if (transcriptOn) accent else textSecondary,
-                            fontFamily = piMono, fontSize = 10.sp)
-                    }
-                }
                 Box(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
@@ -881,11 +867,6 @@ fun ChatScreen(
         // widgets, footer), so we suppress the app's duplicate chrome below to
         // avoid a second "Working..." spinner and stray separators.
         val mirrorFrame by vm.mirrorFrame.collectAsState()
-        val viewMode by vm.viewMode.collectAsState()
-        val transcriptMessages by vm.st.messages.collectAsState()
-        // Mirror frames are only wanted while the mirror is actually visible —
-        // in transcript mode the structured message stream already carries
-        // everything, and skipping the frame pump saves the metered link.
         // Terminal text size, pinch-adjustable and persisted across launches.
         val ttyFontSp by vm.ttyFontSp.collectAsState()
         val selfId = sessions.firstOrNull { it.isSelf }?.id
@@ -901,8 +882,7 @@ fun ChatScreen(
         // on ON_STOP and re-subscribe on ON_START (the host sends an immediate
         // snapshot on subscribe, so the view refreshes at once on return).
         val lifecycleOwner = LocalLifecycleOwner.current
-        DisposableEffect(mirrorTarget, viewMode, lifecycleOwner) {
-            if (viewMode == ViewMode.Transcript) return@DisposableEffect onDispose { }
+        DisposableEffect(mirrorTarget, lifecycleOwner) {
             // Subscribe immediately on (re)compose — we're in the foreground here.
             // Relying on the observer's ON_START alone failed to fire on the initial
             // composition, so the mirror never subscribed until a tab switch.
@@ -927,9 +907,7 @@ fun ChatScreen(
         }
 
         Column(modifier = Modifier.fillMaxSize().background(bg).imePadding()) {
-        PiHeader(status, busy, { vm.disconnect() }, uiTitle?.take(30),
-            onToggleTranscript = { vm.toggleViewMode() },
-            transcriptOn = viewMode == ViewMode.Transcript)
+        PiHeader(status, busy, { vm.disconnect() }, uiTitle?.take(30))
 
         // Host notify() messages and dropped-send warnings.
         if (notifyBanners.isNotEmpty()) {
@@ -960,14 +938,7 @@ fun ChatScreen(
         // The mirror IS the session view — it renders pi's whole screen (status,
         // widgets, loader, footer). A neutral placeholder shows until the first
         // frame arrives (no UI flash).
-        if (viewMode == ViewMode.Transcript) {
-            TranscriptScreen(
-                vm = vm,
-                messages = transcriptMessages,
-                busy = busy,
-                modifier = Modifier.weight(1f),
-            )
-        } else BoxWithConstraints(modifier = Modifier.weight(1f)) {
+        BoxWithConstraints(modifier = Modifier.weight(1f)) {
             // Measured monospace metrics feed the host so it renders at our width.
             // Pinching the mirror changes ttyFontSp, which re-measures the grid and
             // reports the new column count, so pi re-composes at the new size.
@@ -994,6 +965,13 @@ fun ChatScreen(
                     )
                 }
             }
+            // Floating read-aloud chip: phone-only by construction — it is an
+            // app overlay on the mirror, so the desktop terminal never renders
+            // anything. Speaks the latest assistant message via on-device TTS.
+            ReadAloudChip(
+                vm = vm,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 18.dp),
+            )
         }
 
         // Type straight into pi's terminal: a special-key row (esc/ctrl/alt/arrows)
@@ -1175,3 +1153,61 @@ fun sessionTime(ts: Long): String {
     return fullTimeFormat.format(java.util.Date(ts))
 }
 
+
+// ── Floating read-aloud chip ───────────────────────────────────────────
+
+/**
+ * Floating "read aloud" chip that hovers over the terminal mirror. Tap to
+ * speak the latest assistant message on-device (TextToSpeech); tap again to
+ * stop. Phone-only by construction: it is an app overlay, so the desktop
+ * terminal renders nothing and the host protocol is untouched.
+ *
+ * Hides entirely while there is nothing to speak (no assistant message yet).
+ */
+@Composable
+fun ReadAloudChip(vm: ChatViewModel, modifier: Modifier = Modifier) {
+    val speech by vm.lastAssistantSpeech.collectAsState()
+    val speakingId by vm.tts.speakingId.collectAsState()
+    val progress by vm.tts.progress.collectAsState()
+    val speaking = speakingId != null
+
+    // Leaving the chat (session switch, disconnect) takes the voice with it.
+    DisposableEffect(Unit) { onDispose { vm.tts.stop() } }
+
+    if (speech == null && !speaking) return
+
+    Box(modifier = modifier.size(56.dp), contentAlignment = Alignment.Center) {
+        if (speaking) {
+            // Thin progress ring hugging the button while speech plays.
+            CircularProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.size(56.dp),
+                color = accent,
+                trackColor = accent.copy(alpha = 0.15f),
+                strokeWidth = 2.5.dp,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .clip(CircleShape)
+                .background(bgSecondary.copy(alpha = 0.94f), CircleShape)
+                .border(1.5.dp, if (speaking) accent else border, CircleShape)
+                .clickable(
+                    role = Role.Button,
+                    onClickLabel = if (speaking) "stop reading aloud" else "read latest reply aloud",
+                ) {
+                    if (speaking) vm.tts.stop()
+                    else speech?.let { (id, text) -> vm.tts.speak(id, text) }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                if (speaking) "■" else "🔊",
+                color = if (speaking) accent else textSecondary,
+                fontFamily = piMono,
+                fontSize = if (speaking) 14.sp else 17.sp,
+            )
+        }
+    }
+}

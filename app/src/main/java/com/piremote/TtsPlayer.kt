@@ -97,6 +97,9 @@ class TtsPlayer(ctx: Context) {
          */
         internal fun stripForSpeech(raw: String): String {
             var t = raw
+            // ANSI escape sequences (CSI + OSC) are visual noise for a voice.
+            t = t.replace(Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]"), " ")
+            t = t.replace(Regex("\u001B\\][^\u0007\u001B]*(\u0007|\u001B\\\\)"), " ")
             // Fenced code blocks (terminated) → one cue.
             t = Regex("```.*?```", RegexOption.DOT_MATCHES_ALL).replace(t, " (code block) ")
             // Unterminated fence (streaming mid-block): drop the rest.
