@@ -903,6 +903,22 @@ fun ChatScreen(
                 vm.setMirror(false, mirrorTarget)
             }
         }
+
+        // Peer sessions may not have finished their WS handshake when we
+        // subscribe (e.g. right after spawning a saved session): the host
+        // drops route_mirror for a not-ready peer with no retry, so the
+        // mirror would stay stale until the user switches tabs. Re-send the
+        // subscribe until a keyframe for the target actually lands — the peer
+        // snapshots immediately on route_mirror, so a landed subscribe means
+        // a keyframe is on its way.
+        LaunchedEffect(mirrorTarget) {
+            if (mirrorTarget.isBlank()) return@LaunchedEffect
+            repeat(8) { attempt ->
+                delay(if (attempt == 0) 1500L else 2500L)
+                if (vm.mirrorFrame.value?.agentId == mirrorTarget) return@LaunchedEffect
+                vm.setMirror(true, mirrorTarget)
+            }
+        }
         Column(modifier = Modifier.fillMaxSize().background(bg).imePadding()) {
         PiHeader(status, busy, { vm.disconnect() }, uiTitle?.take(30))
 
