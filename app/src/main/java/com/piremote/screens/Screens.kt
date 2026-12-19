@@ -946,6 +946,11 @@ fun ChatScreen(
         var speakerAnchors by remember { mutableStateOf(emptyMap<Int, SpeakerAnchor>()) }
         val ttsSpeakingId by vm.tts.speakingId.collectAsState()
         LaunchedEffect(messagesForAnchors, mirrorTarget, liveFrame != null) {
+            // message_end races the mirror's final frames — scanning immediately
+            // can anchor on a half-rendered buffer (icon mid-paragraph). The
+            // delay lets the last frame land, and re-keying cancels a pending
+            // scan (debounce) when the stream keeps moving.
+            delay(500)
             val f = currentFrameForAnchors
             speakerAnchors = if (f == null) emptyMap()
             else withContext(Dispatchers.Default) {
