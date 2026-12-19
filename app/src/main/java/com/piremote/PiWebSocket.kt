@@ -91,6 +91,11 @@ class PiWebSocket : WebSocketListener() {
         var sessionId: String = ""
 
         val messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+        // Durable record of finalized assistant text blocks, append-only and
+        // independent of the live list above (which is connection-scoped and
+        // subject to DB-restore/promotion races). Backs the stateless mirror
+        // anchor scan — every reply this process has seen stays anchorable.
+        val durableReplies = MutableStateFlow<List<ChatMessage>>(emptyList())
         val assistingText = MutableStateFlow("")
         val thinking = MutableStateFlow("")
         val busy = MutableStateFlow(false)
@@ -166,7 +171,10 @@ class PiWebSocket : WebSocketListener() {
     private val _fallbackBusy = MutableStateFlow(false)
     private val _fallbackTurnSummary = MutableStateFlow<TurnSummary?>(null)
 
+    private val _fallbackDurableReplies = MutableStateFlow<List<ChatMessage>>(emptyList())
+
     val messageFlow: StateFlow<List<ChatMessage>> = agentFlow({ it.messages }, _fallbackMessages)
+    val durableRepliesFlow: StateFlow<List<ChatMessage>> = agentFlow({ it.durableReplies }, _fallbackDurableReplies)
     val assistingTextFlow: StateFlow<String> = agentFlow({ it.assistingText }, _fallbackAssistingText)
     val busyFlow: StateFlow<Boolean> = agentFlow({ it.busy }, _fallbackBusy)
     val turnSummaryFlow: StateFlow<TurnSummary?> = agentFlow({ it.turnSummary }, _fallbackTurnSummary)
@@ -447,6 +455,13 @@ class PiWebSocket : WebSocketListener() {
         placeholder.name = "pi"
         placeholder.isSelf = true
         placeholder.messages.value = placeholder.messages.value + saved
+        // Seed the durable store too, so restored replies are anchorable.
+        val restored = saved.filter { it.type == MessageToolType.Assistant }
+        if (restored.isNotEmpty()) {
+            val dr = placeholder.durableReplies.value
+            val next = dr + restored
+            placeholder.durableReplies.value = if (next.size > 60) next.takeLast(60) else next
+        }
     }
 
     // True once the host sent a `history` frame on the current connection. Reset
@@ -1175,6 +1190,13 @@ class PiWebSocket : WebSocketListener() {
                 ml[idx] = ml[idx].copy(type = MessageToolType.Assistant, content = sub, stream = stream)
                 state.messages.value = ml
             } else { state.messages.value = ml + ChatMessage(type = MessageToolType.Assistant, content = sub, stream = stream) }
+            // Mirror into the durable store for stateless anchor scans. es()
+            // can re-fire for the same block — dedupe when the tail matches.
+            val dr = state.durableReplies.value
+            if (dr.lastOrNull()?.content != sub) {
+                val next = dr + ChatMessage(type = MessageToolType.Assistant, content = sub)
+                state.durableReplies.value = if (next.size > 60) next.takeLast(60) else next
+            }
         } else {
             state.messages.value = state.messages.value.filterNot { it.type == MessageToolType.Streaming && it.content.isBlank() }
         }
@@ -1298,6 +1320,7 @@ class PiWebSocket : WebSocketListener() {
             // a normal reconnect (and DB-restored history) isn't wiped.
             if (s.sessionId.isNotBlank() && a.sessionId.isNotBlank() && a.sessionId != s.sessionId) {
                 a.messages.value = emptyList()
+                a.durableReplies.value = emptyList()
                 a.assistingText.value = ""
                 a.thinking.value = ""
                 a.turnSummary.value = null
@@ -1320,6 +1343,7 @@ class PiWebSocket : WebSocketListener() {
             // Merge: prepend placeholder's saved history before any live
             // messages the self agent has already accumulated.
             selfState.messages.value = placeholder.messages.value + selfState.messages.value
+            selfState.durableReplies.value = placeholder.durableReplies.value + selfState.durableReplies.value
             agentMap.remove(REPO_PLACEHOLDER_ID)
             _agents.value = agentMap.values.toList()
             if (_selectedAgentId.value == REPO_PLACEHOLDER_ID) _selectedAgentId.value = self.id

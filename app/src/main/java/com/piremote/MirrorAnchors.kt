@@ -12,13 +12,8 @@ package com.piremote
  * button — never a wrong one.
  */
 
-/**
- * One inline read-aloud affordance: drawn at the END of grid line [lineIdx].
- * [lineText] is the normalized text of that line at compute time — the UI
- * uses it to validate the anchor against later frames and drop it when the
- * buffer reflows, instead of leaving the glyph on whatever moved in.
- */
-data class SpeakerAnchor(val msgId: String, val text: String, val lineText: String)
+/** One inline read-aloud affordance: drawn at the END of grid line [lineIdx]. */
+data class SpeakerAnchor(val msgId: String, val text: String)
 
 object MirrorAnchors {
 
@@ -100,7 +95,7 @@ object MirrorAnchors {
             // Single-line replies (or a boundary right below the match) anchor
             // on the matched line itself.
             val anchorLine = if (end > start) end else start
-            result[anchorLine] = SpeakerAnchor(msg.id, msg.content, norm[anchorLine])
+            result[anchorLine] = SpeakerAnchor(msg.id, msg.content)
         }
         return result
     }

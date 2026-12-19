@@ -111,6 +111,9 @@ class ChatUIState(
     val serverUrl: MutableStateFlow<String>,
     val inputText: MutableStateFlow<String>,
     val messages: StateFlow<List<ChatMessage>>,
+    // Durable assistant replies for the selected agent (survives turn
+    // resets) — backs the stateless mirror anchor scan.
+    val durableReplies: StateFlow<List<ChatMessage>>,
     val streamingText: StateFlow<String>,
     val status: StateFlow<ConnectionStatus>,
     val busy: StateFlow<Boolean>,
@@ -200,6 +203,7 @@ class ChatViewModel(private val _ws: PiWebSocket, private val _ctx: Context) : V
         serverUrl = _url,
         inputText = _inp,
         messages = _ws.messageFlow,
+        durableReplies = _ws.durableRepliesFlow,
         streamingText = _ws.assistingTextFlow,
         status = _ws.statusFlow,
         busy = _ws.busyFlow,

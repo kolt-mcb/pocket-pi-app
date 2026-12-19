@@ -62,6 +62,7 @@ import java.text.SimpleDateFormat
 import java.util.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
@@ -939,37 +940,43 @@ fun ChatScreen(
 
         // Inline read-aloud anchors: locate assistant replies inside the mirror
         // grid so MirrorSurface can draw a small 🔊 at the end of each block.
-        // Recomputed when the message stream changes (a reply finishing) — not
-        // per frame — and off the main thread (it scans the whole scrollback).
-        val messagesForAnchors by vm.st.messages.collectAsState()
+        // STATELESS: re-scan the whole buffer against every reply this process
+        // has seen (the durable per-agent store), whenever things go quiet.
+        // No anchor bookkeeping can go stale — scroll, reflow, and new turns
+        // simply re-anchor on the next settled tick. The live message flow is
+        // NOT used here: it is connection-scoped and resets race the DB
+        // restore, which is why one-shot anchoring kept losing icons.
+        val durableReplies by vm.st.durableReplies.collectAsState()
+        val repliesForScan by rememberUpdatedState(durableReplies)
         val currentFrameForAnchors by rememberUpdatedState(liveFrame)
         var speakerAnchors by remember { mutableStateOf(emptyMap<Int, SpeakerAnchor>()) }
         val ttsSpeakingId by vm.tts.speakingId.collectAsState()
-        LaunchedEffect(messagesForAnchors, mirrorTarget, liveFrame != null) {
-            // message_end races the mirror's final frames — scanning immediately
-            // can anchor on a half-rendered buffer (icon mid-paragraph). The
-            // delay lets the last frame land, and re-keying cancels a pending
-            // scan (debounce) when the stream keeps moving.
-            delay(500)
-            val f = currentFrameForAnchors
-            val prev = speakerAnchors
-            speakerAnchors = if (f == null) emptyMap()
-            else withContext(Dispatchers.Default) {
-                val fresh = MirrorAnchors.compute(f.lines, messagesForAnchors)
-                buildMap {
-                    // Keep anchors whose line still holds the same text: the
-                    // buffer grows append-only, so a validated anchor stays
-                    // valid; a reflow drops it rather than misplacing it.
-                    prev.forEach { (idx, a) ->
-                        val cur = f.lines.getOrNull(idx)?.let(MirrorAnchors::normalize)
-                        if (cur == a.lineText) put(idx, a)
-                    }
-                    // Only scan messages without a surviving anchor: re-scanning
-                    // an anchored one mid-new-turn runs its block-end scan past
-                    // the reply into the new turn's output and drifts the icon.
-                    val anchored = values.map { it.msgId }.toSet()
-                    fresh.forEach { (idx, a) -> if (a.msgId !in anchored) put(idx, a) }
+        LaunchedEffect(mirrorTarget, liveFrame != null) {
+            speakerAnchors = emptyMap()
+            var lastSig = ""
+            var quietTicks = 0
+            var lastScanMs = 0L
+            while (isActive) {
+                delay(800)
+                val f = currentFrameForAnchors
+                val reps = repliesForScan
+                // Signature: buffer size + reply count + last reply's content.
+                // Streaming changes the frame every tick, so scans only fire
+                // once the buffer AND the reply set have been stable ~1.6s.
+                val sig = "${f?.lines?.size}:${reps.size}:${reps.lastOrNull()?.content?.hashCode()}"
+                quietTicks = if (sig == lastSig) quietTicks + 1 else 0
+                lastSig = sig
+                val now = System.currentTimeMillis()
+                val settled = quietTicks >= 1 && now - lastScanMs >= 800
+                val backstop = now - lastScanMs > 6000
+                if (f == null || reps.isEmpty()) {
+                    if (speakerAnchors.isNotEmpty()) speakerAnchors = emptyMap()
+                    continue
                 }
+                if (!settled && !backstop) continue
+                val res = withContext(Dispatchers.Default) { MirrorAnchors.compute(f.lines, reps) }
+                if (res != speakerAnchors) speakerAnchors = res
+                lastScanMs = System.currentTimeMillis()
             }
         }
 
