@@ -952,9 +952,24 @@ fun ChatScreen(
             // scan (debounce) when the stream keeps moving.
             delay(500)
             val f = currentFrameForAnchors
+            val prev = speakerAnchors
             speakerAnchors = if (f == null) emptyMap()
             else withContext(Dispatchers.Default) {
-                MirrorAnchors.compute(f.lines, messagesForAnchors)
+                val fresh = MirrorAnchors.compute(f.lines, messagesForAnchors)
+                buildMap {
+                    // Keep anchors whose line still holds the same text: the
+                    // buffer grows append-only, so a validated anchor stays
+                    // valid; a reflow drops it rather than misplacing it.
+                    prev.forEach { (idx, a) ->
+                        val cur = f.lines.getOrNull(idx)?.let(MirrorAnchors::normalize)
+                        if (cur == a.lineText) put(idx, a)
+                    }
+                    // Only scan messages without a surviving anchor: re-scanning
+                    // an anchored one mid-new-turn runs its block-end scan past
+                    // the reply into the new turn's output and drifts the icon.
+                    val anchored = values.map { it.msgId }.toSet()
+                    fresh.forEach { (idx, a) -> if (a.msgId !in anchored) put(idx, a) }
+                }
             }
         }
 
