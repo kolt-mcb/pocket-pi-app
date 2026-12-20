@@ -37,6 +37,12 @@ class PiWebSocket : WebSocketListener() {
     private var sock: WebSocket? = null
     private var pendingUrl: String = ""
     private var retryCount = 0
+    // True from newWebSocket() until that socket opens or fails. This, not the
+    // Connecting status, is what "an attempt is already running" means: the
+    // status also reads Connecting while a retry is merely *scheduled* (or was
+    // cancelled by a network drop), and guarding on it made every scheduled
+    // retry a no-op, leaving the app stuck on "Connecting…" after any drop.
+    @Volatile private var attemptInFlight = false
 
     // ── Background/battery policy state (driven by ConnectionPolicy) ──────
     // Idle release: the app went to the background with nothing in flight, so
@@ -328,13 +334,15 @@ class PiWebSocket : WebSocketListener() {
         // Abandon any prior socket first so its callbacks (now stale) don't
         // interleave events from two connections or trigger a phantom reconnect.
         sock?.cancel()
+        attemptInFlight = true
         sock = clientForUrl(u).newWebSocket(Request.Builder().url(u).build(), this)
     }
     private fun reconnect() {
-        if (pendingUrl.isBlank()) return
-        if (_s.value == ConnectionStatus.Connecting) return
+        if (pendingUrl.isBlank() || idleSuspended) return
+        if (attemptInFlight) return
         _s.value = ConnectionStatus.Connecting
         sock?.cancel()
+        attemptInFlight = true
         sock = clientForUrl(pendingUrl).newWebSocket(Request.Builder().url(pendingUrl).build(), this)
     }
     fun disconnect() {
@@ -343,6 +351,7 @@ class PiWebSocket : WebSocketListener() {
         idleSuspended = false
         reconnectJob?.cancel()
         reconnectJob = null
+        attemptInFlight = false
         sock?.close(1000, null)
         // NOTE: do NOT cancel `scope` — it hosts the stateIn sharing coroutines
         // for the UI-facing flows, and this object is reused across reconnects.
@@ -366,6 +375,7 @@ class PiWebSocket : WebSocketListener() {
         reconnectJob = null
         val s = sock
         sock = null
+        attemptInFlight = false   // s's callbacks now fail the identity check
         s?.close(1000, "idle")
         _s.value = ConnectionStatus.Disconnected
     }
@@ -385,8 +395,7 @@ class PiWebSocket : WebSocketListener() {
      */
     fun retryNow() {
         if (idleSuspended || pendingUrl.isBlank() || !networkUp) return
-        val st = _s.value
-        if (st == ConnectionStatus.Connected || st == ConnectionStatus.Connecting) return
+        if (_s.value == ConnectionStatus.Connected || attemptInFlight) return
         retryCount = 0
         reconnectJob?.cancel()
         reconnectJob = scope.launch { reconnect() }
@@ -662,6 +671,7 @@ class PiWebSocket : WebSocketListener() {
 
     override fun onOpen(ws: WebSocket, r: okhttp3.Response) {
         if (ws !== sock) { ws.cancel(); return }   // stale socket from an abandoned connect
+        attemptInFlight = false
         _s.value = ConnectionStatus.Connected
         retryCount = 0
         // Re-report the viewport on this fresh connection — the new host needs our
@@ -692,6 +702,7 @@ class PiWebSocket : WebSocketListener() {
     }
     override fun onFailure(ws: WebSocket, t: Throwable, r: okhttp3.Response?) {
         if (ws !== sock) return   // stale socket we already abandoned
+        attemptInFlight = false
         val msg = t.message ?: "Connection failed"
         // Auto-reconnect: a fast 250ms first attempt (most drops are transient
         // blips — a fixed 2s floor froze the mirror noticeably), then increasing
@@ -770,6 +781,7 @@ class PiWebSocket : WebSocketListener() {
     }
     override fun onClosed(ws: WebSocket, code: Int, reason: String) {
         if (ws !== sock) return   // stale socket we already abandoned
+        attemptInFlight = false
         _s.value = ConnectionStatus.Disconnected
         // Clear busy on every known agent — no global busy flag now.
         agentMap.values.forEach { it.busy.value = false }

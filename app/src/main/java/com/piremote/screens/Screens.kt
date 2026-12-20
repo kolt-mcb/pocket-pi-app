@@ -60,6 +60,7 @@ import com.piremote.tty.parseToolArgs
 import com.piremote.tty.parseWriteContent
 import java.text.SimpleDateFormat
 import java.util.*
+import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -1032,20 +1033,15 @@ private fun MirrorPane(
                 continue
             }
             if (!settled && !backstop) continue
-            // The frame buffer is a shared mutable list: the WS thread
-            // mutates it in place (keyframe swaps, head-trimmed diffs)
-            // while this scan iterates it off-main. A landed update
-            // mid-iteration throws CME/IOOBE — skip the tick (the next
-            // settled scan re-anchors ~1.6s later) instead of crashing.
-            val res = try {
-                withContext(Dispatchers.Default) { MirrorAnchors.compute(f.lines, reps) }
-            } catch (e: ConcurrentModificationException) {
-                android.util.Log.d("Anchors", "scan skipped: buffer raced (CME)")
-                continue
-            } catch (e: IndexOutOfBoundsException) {
-                android.util.Log.d("Anchors", "scan skipped: buffer raced (IOOBE)")
-                continue
+            // f.lines is the live SnapshotStateList the WS thread rewrites
+            // (in withMutableSnapshot) on every frame. Iterating it outside a
+            // snapshot raced those writes — ConcurrentModificationException,
+            // fatal. Copy it inside a read-only snapshot, which sees one
+            // committed state whole, and scan the copy off-main.
+            val lines = Snapshot.takeSnapshot().let { snap ->
+                try { snap.enter { f.lines.toList() } } finally { snap.dispose() }
             }
+            val res = withContext(Dispatchers.Default) { MirrorAnchors.compute(lines, reps) }
             android.util.Log.d("Anchors", "scan: reps=${reps.size} frame=${f.lines.size} anchors=${res.keys}")
             if (res != speakerAnchors) speakerAnchors = res
             lastScanMs = System.currentTimeMillis()

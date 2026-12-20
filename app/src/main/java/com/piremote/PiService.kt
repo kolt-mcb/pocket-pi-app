@@ -37,6 +37,16 @@ class PiService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // A null intent is the system re-creating us after the process died
+        // (START_STICKY). There is no live connection behind it then — the
+        // socket lived in the dead process — so a notification claiming
+        // "Connected" would be a lie, and the restarted dataSync service still
+        // carries the spent time budget into the Android 15 timeout below.
+        // Bow out; the app restarts the service when it actually reconnects.
+        if (intent == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         running = true
         val serverHost = intent?.getStringExtra(EXTRA_HOST) ?: "Pi"
         val busy = intent?.getBooleanExtra(EXTRA_BUSY, false) == true
@@ -56,6 +66,22 @@ class PiService : Service() {
         }
 
         return START_STICKY
+    }
+
+    /**
+     * Android 15+: a dataSync foreground service may run ~6h per 24h. When that
+     * runs out the system calls this, and if the service hasn't stopped within
+     * a few seconds it kills the app with ForegroundServiceDidNotStopInTimeException.
+     * Stop now and latch the quota flag so start() doesn't immediately retry.
+     * The socket itself is untouched: it keeps working while the app is in the
+     * foreground, it just loses the background keep-alive until the next connect.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w("PiService", "foreground service time limit reached (type=$fgsType); stopping")
+        markQuotaFailed()
+        running = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
